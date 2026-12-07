@@ -31,13 +31,18 @@ POLYMARKET_API_SECRET = os.getenv("POLYMARKET_API_SECRET", "")
 POLYMARKET_PASSPHRASE = os.getenv("POLYMARKET_PASSPHRASE", "")
 
 # Paper Trading & Simulation Settings
-PAPER_STARTING_BALANCE = float(os.getenv("PAPER_STARTING_BALANCE", "1000.0"))  # in USDC
+PAPER_STARTING_BALANCE = float(os.getenv("PAPER_STARTING_BALANCE", "30.0"))  # in USDC
 PORTFOLIO_FILE = BASE_DIR / "paper_portfolio.json"
 
-# Risk & Strategy Defaults
+# Risk & Strategy Defaults (Calibrated for $30 Micro-Pilot)
 MIN_LIQUIDITY_USDC = float(os.getenv("MIN_LIQUIDITY_USDC", "5000.0"))
-MAX_POSITION_SIZE_USDC = float(os.getenv("MAX_POSITION_SIZE_USDC", "100.0"))
-MAX_PORTFOLIO_ALLOCATION_PCT = float(os.getenv("MAX_PORTFOLIO_ALLOCATION_PCT", "0.20"))  # Max 20% in one market
-MIN_SPREAD_THRESHOLD_PCT = float(os.getenv("MIN_SPREAD_THRESHOLD_PCT", "0.03"))  # 3% spread minimum for market making
+QUOTE_SIZE_USDC = float(os.getenv("QUOTE_SIZE_USDC", "5.0"))  # $5 per quote (~16.7% of $30)
+MAX_ACTIVE_MARKETS = int(os.getenv("MAX_ACTIVE_MARKETS", "3"))  # Max $15 deployed at once
+MAX_POSITION_SIZE_USDC = float(os.getenv("MAX_POSITION_SIZE_USDC", "6.0"))
+MAX_PORTFOLIO_ALLOCATION_PCT = float(os.getenv("MAX_PORTFOLIO_ALLOCATION_PCT", "0.25"))  # Max 25% in one market
+MAX_DAILY_LOSS_USDC = float(os.getenv("MAX_DAILY_LOSS_USDC", "4.50"))  # Daily circuit breaker (-15% of $30)
+STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "0.12"))  # 12% per-position hard stop-loss
+MIN_SHARE_ORDER = float(os.getenv("MIN_SHARE_ORDER", "5.0"))  # Polymarket CLOB min share size
+MIN_SPREAD_THRESHOLD_PCT = float(os.getenv("MIN_SPREAD_THRESHOLD_PCT", "0.04"))  # 4% spread minimum for market making
 ARBITRAGE_MIN_PROFIT_PCT = float(os.getenv("ARBITRAGE_MIN_PROFIT_PCT", "0.01"))  # 1% minimum profit margin
 SIMULATED_LATENCY_MS = int(os.getenv("SIMULATED_LATENCY_MS", "150"))  # 150ms roundtrip delay

@@ -9,7 +9,13 @@ import logging
 from pathlib import Path
 from aiohttp import web
 
-from config import PAPER_STARTING_BALANCE
+from config import (
+    PAPER_STARTING_BALANCE,
+    QUOTE_SIZE_USDC,
+    MAX_ACTIVE_MARKETS,
+    MAX_DAILY_LOSS_USDC,
+    STOP_LOSS_PCT,
+)
 from market_scanner import MarketScanner
 from orderbook import OrderBookFetcher
 from paper_trader import PaperTrader
@@ -35,8 +41,10 @@ mm = ActiveMarketMaker(
     paper_trader=trader,
     spot_anchor=spot_anchor,
     min_spread_pct=4.0,
-    quote_size_usdc=25.0,
-    max_active_markets=5,
+    quote_size_usdc=QUOTE_SIZE_USDC,
+    max_active_markets=MAX_ACTIVE_MARKETS,
+    max_daily_loss_usdc=MAX_DAILY_LOSS_USDC,
+    stop_loss_pct=STOP_LOSS_PCT,
 )
 
 loop_state = {
@@ -46,6 +54,7 @@ loop_state = {
     "opportunities_found": 0,
     "active_quotes": 0,
     "total_fills": 0,
+    "kill_switch": False,
 }
 
 
@@ -60,15 +69,7 @@ async def background_scanner_loop():
             now_str = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
             loop_state["last_scan_time"] = now_str
 
-            # 1. Fetch active markets
-            markets = await asyncio.to_thread(scanner.fetch_markets, limit=40, order="volume24hr")
-
-            # 2. Update Precision Market Maker (Checks fills, applies inventory skew, toxicity shield, places quotes)
-            mm_res = await asyncio.to_thread(mm.update, markets, fetcher)
-            loop_state["active_quotes"] = mm_res.get("open_count", 0)
-            loop_state["total_fills"] = mm_res.get("total_fills", 0)
-
-            # 3. Mark-to-market valuations for held positions
+            # 1. Refresh mark-to-market valuations before kill-switch & quoting
             if trader.positions:
                 price_map = {}
                 for tid in list(trader.positions.keys()):
@@ -76,6 +77,16 @@ async def background_scanner_loop():
                     if b and b.midpoint:
                         price_map[tid] = b.midpoint
                 trader.update_market_prices(price_map)
+
+            # 2. Fetch active markets (scan top 80 so non-sports filters still leave strong targets)
+            markets = await asyncio.to_thread(scanner.fetch_markets, limit=80, order="volume24hr")
+
+            # 3. Update Precision Market Maker (Kill-switch, fills, repricing/stop-loss, inventory reconciliation, quotes)
+            mm_res = await asyncio.to_thread(mm.update, markets, fetcher)
+            loop_state["active_quotes"] = mm_res.get("open_count", 0)
+            loop_state["total_fills"] = mm_res.get("total_fills", 0)
+            loop_state["kill_switch"] = mm_res.get("kill_switch", False)
+            loop_state["status"] = "KILL_SWITCH" if loop_state["kill_switch"] else "Active"
 
             # 4. Check for Arbitrage
             candidates = scanner.find_arbitrage_candidates(markets, min_profit_pct=MIN_MARGIN)
@@ -135,8 +146,29 @@ async def handle_status_api(request):
     """JSON API returning current live stats."""
     stats = telemetry.get_summary_stats()
     spot_info = spot_anchor.get_status_summary()
+    open_positions = [
+        {
+            "question": p.question,
+            "outcome": p.outcome,
+            "shares": round(p.shares, 2),
+            "avg_entry": round(p.avg_entry_price, 3),
+            "current_price": round(p.current_price, 3),
+            "unrealized_pnl": round(p.unrealized_pnl, 2),
+            "pnl_pct": round(p.pnl_pct, 1),
+        }
+        for p in trader.positions.values()
+    ]
     return web.json_response({
         "loop_state": loop_state,
+        "risk_config": {
+            "starting_capital": PAPER_STARTING_BALANCE,
+            "quote_size_usdc": QUOTE_SIZE_USDC,
+            "max_active_markets": MAX_ACTIVE_MARKETS,
+            "max_daily_loss_usdc": MAX_DAILY_LOSS_USDC,
+            "stop_loss_pct": STOP_LOSS_PCT,
+            "kill_switch_triggered": mm.kill_switch_triggered,
+            "kill_switch_reason": mm.kill_switch_reason,
+        },
         "portfolio": {
             "balance": round(trader.balance, 2),
             "total_equity": round(trader.total_equity, 2),
@@ -145,6 +177,7 @@ async def handle_status_api(request):
             "wins": trader.wins,
             "losses": trader.losses,
             "positions_count": len(trader.positions),
+            "open_positions": open_positions,
         },
         "market_making": {
             "active_quotes": mm.get_active_quotes_list(),
@@ -233,6 +266,8 @@ async def handle_dashboard(request):
     .pill-open {{ background: rgba(56, 189, 248, 0.15); color: #38bdf8; }}
     .pill-filled {{ background: rgba(16, 185, 129, 0.15); color: #10b981; }}
     .pill-cancelled {{ background: rgba(148, 163, 184, 0.15); color: #94a3b8; }}
+    .pill-repriced {{ background: rgba(245, 158, 11, 0.15); color: #f59e0b; }}
+    .pill-stopped_out {{ background: rgba(244, 63, 94, 0.15); color: #f43f5e; }}
     footer {{ text-align: center; color: #64748b; font-size: 0.8rem; margin-top: 40px; }}
   </style>
 </head>
@@ -240,23 +275,31 @@ async def handle_dashboard(request):
   <div class="container">
     <header>
       <div>
-        <h1>⚡ Polymarket Precision Market Maker</h1>
-        <p style="color: #64748b; font-size: 0.85rem; margin-top: 4px;">Avellaneda-Stoikov Inventory Skew &bull; Real-Time Spot Anchor &bull; Toxicity Shield</p>
+        <h1>⚡ Polymarket Precision Market Maker (${PAPER_STARTING_BALANCE:.0f} Pilot)</h1>
+        <p style="color: #64748b; font-size: 0.85rem; margin-top: 4px;">
+          ${QUOTE_SIZE_USDC:.0f}/Quote &bull; Max {MAX_ACTIVE_MARKETS} Markets &bull; -{STOP_LOSS_PCT*100:.0f}% Stop-Loss &bull; -${MAX_DAILY_LOSS_USDC:.2f} Daily Kill-Switch
+        </p>
       </div>
       <div>
-        <span class="badge"><span class="dot"></span> {loop_state['status']}</span>
+        <span class="badge" style="{'background: rgba(244,63,94,0.15); color: #f43f5e;' if mm.kill_switch_triggered else ''}"><span class="dot" style="{'background: #f43f5e;' if mm.kill_switch_triggered else ''}"></span> {loop_state['status']}</span>
         <a href="/download-telemetry" class="btn" style="margin-left: 12px;">📥 Download CSV</a>
       </div>
     </header>
 
     <div class="grid">
       <div class="card">
-        <div class="card-title">Total Equity</div>
+        <div class="card-title">Total Equity (Start ${PAPER_STARTING_BALANCE:.0f})</div>
         <div class="card-val">${total_equity:,.2f}</div>
+        <div style="font-size: 0.75rem; color: {'#10b981' if roi_pct >= 0 else '#f43f5e'}; margin-top: 4px;">
+          Cash: ${trader.balance:,.2f} &bull; ROI: {roi_pct:+.2f}%
+        </div>
       </div>
       <div class="card">
-        <div class="card-title">Realized PnL</div>
+        <div class="card-title">Realized / Unrealized</div>
         <div class="card-val {'positive' if trader.total_realized_pnl >= 0 else 'negative'}">${trader.total_realized_pnl:+,.2f}</div>
+        <div style="font-size: 0.75rem; color: {'#10b981' if trader.total_unrealized_pnl >= 0 else '#f43f5e'}; margin-top: 4px;">
+          Open PnL: ${trader.total_unrealized_pnl:+,.2f}
+        </div>
       </div>
       <div class="card">
         <div class="card-title">Win / Loss</div>
@@ -274,8 +317,42 @@ async def handle_dashboard(request):
         <div class="card-val" style="color: #38bdf8;">{loop_state['active_quotes']}</div>
       </div>
       <div class="card">
-        <div class="card-title">Filled Trades</div>
+        <div class="card-title">Closed Trades</div>
         <div class="card-val positive">{loop_state['total_fills']}</div>
+      </div>
+    </div>
+
+    <!-- Open Positions Table -->
+    <div class="card" style="margin-bottom: 24px;">
+      <div class="section-title">
+        <span>📦 Open Inventory ({len(trader.positions)}/{MAX_ACTIVE_MARKETS} Max)</span>
+        <span style="font-size: 0.8rem; color: #64748b;">Protected by -{STOP_LOSS_PCT*100:.0f}% Stop-Loss &amp; Auto-Reprice</span>
+      </div>
+      <div style="overflow-x: auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Market Question</th>
+              <th>Outcome</th>
+              <th style="text-align: right;">Shares</th>
+              <th style="text-align: right;">Entry</th>
+              <th style="text-align: right;">Current</th>
+              <th style="text-align: right;">Unrealized PnL</th>
+            </tr>
+          </thead>
+          <tbody>
+            {"".join(f'''
+            <tr>
+              <td style="max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{p.question}</td>
+              <td style="color: #38bdf8; font-weight: 600;">{p.outcome}</td>
+              <td style="text-align: right;">{p.shares:.1f}</td>
+              <td style="text-align: right;">${p.avg_entry_price:.3f}</td>
+              <td style="text-align: right;">${p.current_price:.3f}</td>
+              <td style="text-align: right; font-weight: 600; color: {'#10b981' if p.unrealized_pnl >= 0 else '#f43f5e'};">${p.unrealized_pnl:+.2f} ({p.pnl_pct:+.1f}%)</td>
+            </tr>
+            ''' for p in trader.positions.values()) or '<tr><td colspan="6" style="text-align:center; padding: 16px; color: #64748b;">No open inventory held (100% cash).</td></tr>'}
+          </tbody>
+        </table>
       </div>
     </div>
 
@@ -309,8 +386,8 @@ async def handle_dashboard(request):
               <td style="text-align: center;">
                 <span class="status-pill pill-{q['status'].lower()}">{q['status']}</span>
               </td>
-              <td style="text-align: right; font-weight: 600; color: {'#10b981' if q['profit'] > 0 else '#94a3b8'};">
-                {f"+${q['profit']:.2f}" if q['profit'] > 0 else "-"}
+              <td style="text-align: right; font-weight: 600; color: {'#10b981' if q['profit'] > 0 else ('#f43f5e' if q['profit'] < 0 else '#94a3b8')};">
+                {f"${q['profit']:+.2f}" if q['profit'] != 0 else "-"}
               </td>
             </tr>
             ''' for q in quotes) or '<tr><td colspan="7" style="text-align:center; padding: 20px; color: #64748b;">Evaluating markets... quotes will be posted shortly.</td></tr>'}
