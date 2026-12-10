@@ -289,9 +289,9 @@ async def handle_dashboard(request):
   <div class="container">
     <header>
       <div>
-        <h1>⚡ Polymarket Crypto Fair-Value Bot (${PAPER_STARTING_BALANCE:.0f} Pilot)</h1>
+        <h1>⚡ Polymarket Dual-Engine Bot (${PAPER_STARTING_BALANCE:.0f} Pilot)</h1>
         <p style="color: #64748b; font-size: 0.85rem; margin-top: 4px;">
-          Spot-Anchored BTC/ETH &bull; ${QUOTE_SIZE_USDC:.0f}/Quote &bull; Min Edge {MIN_EDGE_MAKER*100:.1f}¢ &bull; Equity Floor ${MIN_EQUITY_FLOOR_USDC:.2f}
+          Crypto Fair-Value + Slow-Event MM &bull; ${QUOTE_SIZE_USDC:.0f}/Quote &bull; Equity Floor ${MIN_EQUITY_FLOOR_USDC:.2f}
         </p>
       </div>
       <div>
@@ -381,6 +381,7 @@ async def handle_dashboard(request):
           <thead>
             <tr>
               <th>Side</th>
+              <th>Engine</th>
               <th>Market Question</th>
               <th style="text-align: right;">Our Quote</th>
               <th style="text-align: right;">Fair Value</th>
@@ -394,7 +395,8 @@ async def handle_dashboard(request):
             {"".join(f'''
             <tr>
               <td><span style="color: {'#10b981' if q['side']=='BUY' else '#f43f5e'}; font-weight: 700;">{q['side']}</span></td>
-              <td style="max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{q['question']}</td>
+              <td><span style="font-size: 0.72rem; padding: 2px 6px; border-radius: 4px; background: {'rgba(245,158,11,0.15); color: #f59e0b;' if q.get('engine')=='CRYPTO_FV' else 'rgba(168,85,247,0.15); color: #c084fc;'} font-weight: 600;">{q.get('engine', 'CRYPTO_FV')}</span></td>
+              <td style="max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{q['question']}</td>
               <td style="text-align: right; font-weight: 600;">${q['price']:.3f}</td>
               <td style="text-align: right; color: #f59e0b; font-weight: 600;">{f"${q.get('fair_value', 0):.3f}" if q.get('fair_value', 0) > 0 else "-"}</td>
               <td style="text-align: right; color: #10b981;">{q['spread_pct']:.1f}%</td>
@@ -406,7 +408,7 @@ async def handle_dashboard(request):
                 {f"${q['profit']:+.2f}" if q['profit'] != 0 else "-"}
               </td>
             </tr>
-            ''' for q in quotes) or '<tr><td colspan="8" style="text-align:center; padding: 20px; color: #64748b;">Evaluating crypto strike contracts... quotes will appear when Fair Value edge >= 2.5c.</td></tr>'}
+            ''' for q in quotes) or '<tr><td colspan="9" style="text-align:center; padding: 20px; color: #64748b;">Evaluating Crypto Fair-Value &amp; Slow-Event markets... quotes will appear shortly.</td></tr>'}
           </tbody>
         </table>
       </div>

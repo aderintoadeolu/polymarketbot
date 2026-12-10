@@ -23,9 +23,42 @@ from config import (
 from market_scanner import MarketSummary, MarketScanner
 from orderbook import OrderBook, OrderBookFetcher
 from paper_trader import PaperTrader
-from crypto_pricer import CryptoContract, CryptoFairValueEngine, parse_crypto_contract
+from crypto_pricer import CryptoContract, CryptoFairValueEngine, parse_crypto_contract, parse_iso_utc
 
 logger = logging.getLogger("polymarket_bot.strategies")
+
+SLOW_MM_EXCLUDE_KEYWORDS = (
+    " vs ",
+    " vs. ",
+    "dota",
+    "counter-strike",
+    "cs2",
+    "valorant",
+    "league of legends",
+    "lol:",
+    "map 1",
+    "map 2",
+    "map 3",
+    "game 1",
+    "game 2",
+    "game 3",
+    "handicap",
+    "set 1",
+    "set 2",
+    "(bo3)",
+    "(bo5)",
+    "big bash",
+    "w15 ",
+    "w25 ",
+    "w35 ",
+    "atp ",
+    "wta ",
+    "challenger",
+    "o/u ",
+    "over/under",
+    "win on 2026-",
+    "spread:",
+)
 
 
 class ArbitrageHunter:
@@ -142,6 +175,7 @@ class MMQuote:
     spread_at_quote: float
     created_at: float
     fair_value: float = 0.0
+    strategy_tag: str = "CRYPTO_FV"  # "CRYPTO_FV" or "SLOW_MM"
     status: str = "OPEN"  # "OPEN", "FILLED", "CANCELLED", "REPRICED", "STOPPED_OUT"
     fill_time: Optional[float] = None
     realized_profit: float = 0.0
@@ -182,6 +216,7 @@ class ActiveMarketMaker:
         self.fair_engine = CryptoFairValueEngine()
         self.contract_by_token: Dict[str, CryptoContract] = {}
         self.fair_prob_cache: Dict[str, float] = {}
+        self.strategy_by_token: Dict[str, str] = {}
 
         self.active_quotes: Dict[str, MMQuote] = {}
         self.history: List[MMQuote] = []
@@ -250,6 +285,38 @@ class ActiveMarketMaker:
             return False
         return True
 
+    def _is_safe_slow_market(self, market: MarketSummary, book: OrderBook) -> bool:
+        """
+        Engine 2 filter: Allow Politics, Macro/Fed, Tech/AI, and Culture,
+        while strictly blocking live head-to-head sports/esports and <72h breaking deadlines.
+        """
+        q_low = market.question.lower()
+        if any(kw in q_low for kw in SLOW_MM_EXCLUDE_KEYWORDS):
+            return False
+
+        # Skip crypto here (handled exclusively by Engine 1 CryptoFairValue)
+        if "bitcoin" in q_low or "btc" in q_low or "ethereum" in q_low or "eth" in q_low:
+            return False
+
+        if market.liquidity < 5000.0 or market.volume_24h < 2000.0:
+            return False
+
+        # Require at least 72 hours remaining before expiry to avoid last-minute headline dumps
+        expiry_ts = parse_iso_utc(market.end_date)
+        if not expiry_ts or (expiry_ts - time.time()) < (72.0 * 3600.0):
+            return False
+
+        if not book.best_bid or not book.best_ask or not book.spread_pct:
+            return False
+        if book.best_bid < 0.15 or book.best_ask > 0.85:
+            return False
+        if not (6.0 <= book.spread_pct <= 22.0):
+            return False
+        if book.total_bid_depth_usdc < 300.0 or book.best_bid_size < 25.0 or book.best_ask_size < 25.0:
+            return False
+
+        return True
+
     def _post_counter_sell(
         self,
         token_id: str,
@@ -261,14 +328,19 @@ class ActiveMarketMaker:
         book: OrderBook,
         fair_prob: Optional[float] = None,
         force_aggressive: bool = False,
+        strategy_tag: Optional[str] = None,
     ) -> MMQuote:
-        """Create a counter-SELL quote anchored to Fair Value + Inventory Skew."""
+        """Create a counter-SELL quote anchored to Fair Value (Engine 1) or Wide Spread (Engine 2)."""
         now = time.time()
         inv_skew = min(shares / 150.0, 1.0) * 0.012
+        tag = strategy_tag or self.strategy_by_token.get(token_id, "CRYPTO_FV")
         anchor_px = fair_prob if fair_prob is not None else avg_entry_price
 
         if force_aggressive and book.best_bid:
             sell_price = round(max(book.best_bid, (book.best_ask or book.best_bid) - 0.015), 3)
+        elif tag == "SLOW_MM":
+            ask_target = (book.best_ask or avg_entry_price + 0.02) - 0.01 - inv_skew
+            sell_price = round(min(0.99, max(ask_target, avg_entry_price + 0.015)), 3)
         else:
             fair_target = anchor_px + 0.01 - inv_skew
             ask_target = (book.best_ask or avg_entry_price + 0.02) - 0.01 - inv_skew
@@ -289,13 +361,19 @@ class ActiveMarketMaker:
             spread_at_quote=round(book.spread or 0.0, 3),
             created_at=now,
             fair_value=round(fair_prob, 3) if fair_prob is not None else 0.0,
+            strategy_tag=tag,
         )
         self.active_quotes[sell_qid] = quote
         return quote
 
-    def _should_stop_loss(self, pos: Any, book: OrderBook, fair_prob: Optional[float]) -> bool:
-        """Exit when live Fair Value deteriorates >3c below entry OR catastrophe -22% bid drop."""
-        if fair_prob is not None and fair_prob <= (pos.avg_entry_price - 0.03):
+    def _should_stop_loss(self, pos: Any, book: OrderBook, fair_prob: Optional[float], tag: str) -> bool:
+        """
+        Engine 1 (CRYPTO_FV): exit if Fair Value drops >3c below entry or -22% bid floor.
+        Engine 2 (SLOW_MM): avoid bid-noise whip-saws; exit only on -18% true midpoint break or -22% bid floor.
+        """
+        if tag == "CRYPTO_FV" and fair_prob is not None and fair_prob <= (pos.avg_entry_price - 0.03):
+            return True
+        if tag == "SLOW_MM" and book.midpoint and book.midpoint <= pos.avg_entry_price * 0.82:
             return True
         if book.best_bid and book.best_bid <= pos.avg_entry_price * (1.0 - self.stop_loss_pct):
             return True
@@ -375,6 +453,7 @@ class ActiveMarketMaker:
                             avg_entry_price=entry_px,
                             book=book,
                             fair_prob=fair_prob,
+                            strategy_tag=q.strategy_tag,
                         )
 
             elif q.side == "SELL":
@@ -448,15 +527,17 @@ class ActiveMarketMaker:
                 if fair_prob is not None:
                     q.fair_value = round(fair_prob, 3)
 
-                if self._should_stop_loss(pos, book, fair_prob):
-                    reason = f"Fair ${fair_prob or 0:.3f} vs Entry ${pos.avg_entry_price:.3f}"
+                if self._should_stop_loss(pos, book, fair_prob, q.strategy_tag):
+                    reason = f"Fair ${fair_prob or 0:.3f} / Mid ${book.midpoint or 0:.3f} vs Entry ${pos.avg_entry_price:.3f}"
                     self._trigger_stop_loss(q, pos.shares, book, reason=reason)
                     continue
 
+                reprice_age = 360.0 if q.strategy_tag == "SLOW_MM" else 180.0
+                agg_age = 1200.0 if q.strategy_tag == "SLOW_MM" else 900.0
                 drift = abs(book.midpoint - q.quote_price) / q.quote_price if book.midpoint else 0.0
-                if (now - q.created_at > 180.0) or ((now - q.created_at > 20.0) and drift > 0.04):
+                if (now - q.created_at > reprice_age) or ((now - q.created_at > 20.0) and drift > 0.04):
                     q.status = "REPRICED"
-                    force_agg = (now - pos.created_at) > 900.0
+                    force_agg = (now - pos.created_at) > agg_age
                     self._post_counter_sell(
                         token_id=q.token_id,
                         condition_id=q.condition_id,
@@ -467,6 +548,7 @@ class ActiveMarketMaker:
                         book=book,
                         fair_prob=fair_prob,
                         force_aggressive=force_agg,
+                        strategy_tag=q.strategy_tag,
                     )
 
     def _reconcile_inventory(self, fetcher: OrderBookFetcher):
@@ -483,14 +565,16 @@ class ActiveMarketMaker:
             if not book or not book.best_bid or not book.best_ask:
                 continue
 
+            tag = self.strategy_by_token.get(token_id, "CRYPTO_FV")
             fair_prob = self._get_live_fair_prob(token_id, book)
-            if self._should_stop_loss(pos, book, fair_prob):
+            if self._should_stop_loss(pos, book, fair_prob, tag):
                 trade = self.trader.execute_sell(token_id, pos.shares, book)
                 if trade:
                     logger.warning(f"🛑 [STOP-LOSS SWEEP] {pos.question[:35]}... PnL: ${trade.realized_pnl:+.2f}")
                 continue
 
-            force_agg = (now - pos.created_at) > 900.0
+            agg_age = 1200.0 if tag == "SLOW_MM" else 900.0
+            force_agg = (now - pos.created_at) > agg_age
             self._post_counter_sell(
                 token_id=token_id,
                 condition_id=pos.condition_id,
@@ -501,6 +585,7 @@ class ActiveMarketMaker:
                 book=book,
                 fair_prob=fair_prob,
                 force_aggressive=force_agg,
+                strategy_tag=tag,
             )
 
     def _quote_opportunities(self, markets: List[MarketSummary], fetcher: OrderBookFetcher) -> int:
@@ -515,6 +600,7 @@ class ActiveMarketMaker:
         quotes_created = 0
         now = time.time()
 
+        # Engine 1: Spot-Anchored Crypto Fair-Value (Priority)
         for m in markets:
             if len(active_exposure) >= self.max_active_markets:
                 break
@@ -544,6 +630,7 @@ class ActiveMarketMaker:
                 continue
 
             self.contract_by_token[token_id] = contract
+            self.strategy_by_token[token_id] = "CRYPTO_FV"
             fv = self.fair_engine.evaluate_fair_value(contract, spot, book.midpoint, is_vol)
             if not fv:
                 continue
@@ -576,6 +663,7 @@ class ActiveMarketMaker:
                         spread_at_quote=book.spread or 0.0,
                         created_at=now,
                         fair_value=round(fair_prob, 3),
+                        strategy_tag="CRYPTO_FV",
                         status="FILLED",
                         fill_time=now,
                     )
@@ -588,6 +676,7 @@ class ActiveMarketMaker:
                         avg_entry_price=trade.avg_price,
                         book=book,
                         fair_prob=fair_prob,
+                        strategy_tag="CRYPTO_FV",
                     )
                     active_exposure.add(token_id)
                     quotes_created += 1
@@ -616,11 +705,72 @@ class ActiveMarketMaker:
                     spread_at_quote=book.spread or 0.0,
                     created_at=now,
                     fair_value=round(fair_prob, 3),
+                    strategy_tag="CRYPTO_FV",
                 )
                 active_exposure.add(token_id)
                 quotes_created += 1
                 logger.info(
                     f"✨ [FV QUOTE] Bid ${my_bid:.3f} (Fair: ${fair_prob:.3f}, IV: {fv['implied_vol']:.2f}) on '{m.question[:35]}...'"
+                )
+
+        # Engine 2: Slow-Event Non-Crypto Market Making (Max 2 slots so 1 slot stays reserved for crypto)
+        slow_exposure = sum(1 for tid in active_exposure if self.strategy_by_token.get(tid) == "SLOW_MM")
+        max_slow_slots = max(1, self.max_active_markets - 1)
+        for m in markets:
+            if len(active_exposure) >= self.max_active_markets or slow_exposure >= max_slow_slots:
+                break
+            if self.trader.balance < self.quote_size_usdc:
+                break
+            if not m.clob_token_ids:
+                continue
+
+            token_id = m.clob_token_ids[0]
+            if token_id in active_exposure:
+                continue
+
+            q_low = m.question.lower()
+            if any(kw in q_low for kw in SLOW_MM_EXCLUDE_KEYWORDS):
+                continue
+            if "bitcoin" in q_low or "btc" in q_low or "ethereum" in q_low or "eth" in q_low:
+                continue
+            if m.liquidity < 5000.0 or m.volume_24h < 2000.0:
+                continue
+            expiry_ts = parse_iso_utc(m.end_date)
+            if not expiry_ts or (expiry_ts - now) < (72.0 * 3600.0):
+                continue
+
+            book = fetcher.fetch_order_book(token_id)
+            if not book or not self._is_safe_slow_market(m, book):
+                continue
+
+            my_bid = round(book.best_bid + 0.01, 3)
+            if my_bid < book.best_ask:
+                shares = round(self.quote_size_usdc / my_bid, 1)
+                if shares < MIN_SHARE_ORDER:
+                    continue
+                self.strategy_by_token[token_id] = "SLOW_MM"
+                qid = f"Q-SLOW-{int(now*1000)}-{uuid.uuid4().hex[:4]}"
+                self.active_quotes[qid] = MMQuote(
+                    quote_id=qid,
+                    token_id=token_id,
+                    condition_id=m.condition_id,
+                    question=m.question,
+                    outcome=m.outcomes[0] if m.outcomes else "Yes",
+                    side="BUY",
+                    quote_price=my_bid,
+                    shares=shares,
+                    market_bid_at_quote=book.best_bid,
+                    market_ask_at_quote=book.best_ask,
+                    spread_at_quote=book.spread or 0.0,
+                    created_at=now,
+                    fair_value=0.0,
+                    strategy_tag="SLOW_MM",
+                )
+                active_exposure.add(token_id)
+                slow_exposure += 1
+                quotes_created += 1
+                logger.info(
+                    f"🌐 [SLOW MM QUOTE] Bid ${my_bid:.3f} ({shares}sh, Spread: {book.spread_pct:.1f}%) on '{m.question[:35]}...'"
                 )
 
         return quotes_created
@@ -638,6 +788,7 @@ class ActiveMarketMaker:
                 "side": q.side,
                 "price": q.quote_price,
                 "fair_value": q.fair_value,
+                "engine": q.strategy_tag,
                 "shares": q.shares,
                 "market_bid": q.market_bid_at_quote,
                 "market_ask": q.market_ask_at_quote,
