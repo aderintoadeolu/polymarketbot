@@ -13,46 +13,19 @@ from config import (
     MAX_POSITION_SIZE_USDC,
     QUOTE_SIZE_USDC,
     MAX_ACTIVE_MARKETS,
+    MIN_EQUITY_FLOOR_USDC,
     MAX_DAILY_LOSS_USDC,
     STOP_LOSS_PCT,
     MIN_SHARE_ORDER,
+    MIN_EDGE_MAKER,
+    MIN_EDGE_SNIPE,
 )
 from market_scanner import MarketSummary, MarketScanner
 from orderbook import OrderBook, OrderBookFetcher
 from paper_trader import PaperTrader
+from crypto_pricer import CryptoContract, CryptoFairValueEngine, parse_crypto_contract
 
 logger = logging.getLogger("polymarket_bot.strategies")
-
-# Live in-play sports/esports keywords where sudden score changes create extreme toxic flow
-LIVE_SPORTS_EXCLUDE_KEYWORDS = (
-    "dota 2",
-    "counter-strike",
-    "cs2",
-    "valorant",
-    "league of legends",
-    "lol:",
-    "map 1",
-    "map 2",
-    "map 3",
-    "game 1",
-    "game 2",
-    "game 3",
-    "handicap",
-    "set 1",
-    "set 2",
-    "(bo3)",
-    "(bo5)",
-    "big bash",
-    "w15 ",
-    "w25 ",
-    "w35 ",
-    "atp ",
-    "wta ",
-    "challenger",
-    "win on 2026-",
-    "o/u ",
-    "over/under",
-)
 
 
 class ArbitrageHunter:
@@ -168,46 +141,71 @@ class MMQuote:
     market_ask_at_quote: float
     spread_at_quote: float
     created_at: float
-    status: str = "OPEN"  # "OPEN", "FILLED", "CANCELLED"
+    fair_value: float = 0.0
+    status: str = "OPEN"  # "OPEN", "FILLED", "CANCELLED", "REPRICED", "STOPPED_OUT"
     fill_time: Optional[float] = None
     realized_profit: float = 0.0
 
 
 class ActiveMarketMaker:
     """
-    Precision Market Maker:
-    - Filters out live in-play sports/esports toxicity and ultra-thin books
-    - Never orphans inventory: automatically reprices stale SELL orders
-    - Enforces per-position hard stop-loss and daily portfolio drawdown kill-switch
+    Spot-Anchored Crypto Fair-Value Market Maker & Lead-Lag Sniper:
+    - Trades ONLY price-strike BTC/ETH contracts anchored to live Coinbase spot feeds
+    - Uses Black-Scholes digital & one-touch barrier math with slow-smoothed IV
+    - Bids strictly below Fair Value (maker edge) or snipes lagging asks (taker edge)
+    - Uses Fair-Value deterioration stops (avoiding spread-noise whip-saws) + Permanent Equity Floor
     """
     def __init__(
         self,
         paper_trader: PaperTrader,
         spot_anchor: Optional[Any] = None,
-        min_spread_pct: float = 4.0,
+        min_spread_pct: float = 2.5,
         quote_size_usdc: float = QUOTE_SIZE_USDC,
         max_active_markets: int = MAX_ACTIVE_MARKETS,
+        min_equity_floor_usdc: float = MIN_EQUITY_FLOOR_USDC,
         max_daily_loss_usdc: float = MAX_DAILY_LOSS_USDC,
         stop_loss_pct: float = STOP_LOSS_PCT,
+        min_edge_maker: float = MIN_EDGE_MAKER,
+        min_edge_snipe: float = MIN_EDGE_SNIPE,
     ):
         self.trader = paper_trader
         self.spot_anchor = spot_anchor
         self.min_spread_pct = min_spread_pct
         self.quote_size_usdc = quote_size_usdc
         self.max_active_markets = max_active_markets
+        self.min_equity_floor_usdc = min_equity_floor_usdc
         self.max_daily_loss_usdc = max_daily_loss_usdc
         self.stop_loss_pct = stop_loss_pct
+        self.min_edge_maker = min_edge_maker
+        self.min_edge_snipe = min_edge_snipe
+
+        self.fair_engine = CryptoFairValueEngine()
+        self.contract_by_token: Dict[str, CryptoContract] = {}
+        self.fair_prob_cache: Dict[str, float] = {}
+
         self.active_quotes: Dict[str, MMQuote] = {}
         self.history: List[MMQuote] = []
 
-        # Daily circuit breaker tracking
+        # Circuit breaker tracking (daily + permanent equity floor)
         self.day_key: str = time.strftime("%Y-%m-%d", time.gmtime())
         self.day_start_equity: float = self.trader.total_equity
+        self.permanent_halt: bool = False
         self.kill_switch_triggered: bool = False
         self.kill_switch_reason: str = ""
 
     def _check_kill_switch(self) -> bool:
-        """Reset daily equity baseline at UTC midnight and enforce max daily drawdown."""
+        """Enforce permanent equity floor and daily max drawdown."""
+        if self.permanent_halt or self.trader.total_equity <= self.min_equity_floor_usdc:
+            self.permanent_halt = True
+            self.kill_switch_triggered = True
+            self.kill_switch_reason = (
+                f"Permanent Equity Floor hit: ${self.trader.total_equity:.2f} <= ${self.min_equity_floor_usdc:.2f}"
+            )
+            for q in self.active_quotes.values():
+                if q.status == "OPEN" and q.side == "BUY":
+                    q.status = "CANCELLED"
+            return True
+
         today = time.strftime("%Y-%m-%d", time.gmtime())
         if today != self.day_key:
             self.day_key = today
@@ -225,27 +223,31 @@ class ActiveMarketMaker:
                     q.status = "CANCELLED"
         return self.kill_switch_triggered
 
-    def _is_safe_market(self, market: MarketSummary, book: OrderBook) -> bool:
-        """Filter out in-play esports/sports toxicity, penny tails, and phantom depth."""
-        q_low = market.question.lower()
-        if any(kw in q_low for kw in LIVE_SPORTS_EXCLUDE_KEYWORDS):
-            return False
+    def _get_live_fair_prob(self, token_id: str, book: OrderBook) -> Optional[float]:
+        """Compute updated fair probability for a tracked crypto token using live spot."""
+        contract = self.contract_by_token.get(token_id)
+        if not contract or not self.spot_anchor or not book.midpoint:
+            return self.fair_prob_cache.get(token_id)
+        spot = self.spot_anchor.get_spot(contract.asset)
+        if spot <= 0:
+            return self.fair_prob_cache.get(token_id)
+        is_vol = self.spot_anchor.is_asset_volatile(contract.asset)
+        fv = self.fair_engine.evaluate_fair_value(contract, spot, book.midpoint, is_vol)
+        if fv:
+            self.fair_prob_cache[token_id] = fv["fair_prob"]
+            return fv["fair_prob"]
+        return self.fair_prob_cache.get(token_id)
 
+    def _is_safe_book(self, book: OrderBook) -> bool:
+        """Require healthy two-sided liquidity and sensible price/spread bounds."""
         if not book.best_bid or not book.best_ask or not book.spread_pct:
             return False
-
-        # Avoid penny tails (< $0.12) and capped outcomes (> $0.85)
-        if not (0.12 <= book.best_bid <= 0.85):
+        if book.best_bid < 0.10 or book.best_ask > 0.88:
             return False
-
-        # Spread must be healthy Goldilocks width (not broken/empty > 25%)
         if not (self.min_spread_pct <= book.spread_pct <= 25.0):
             return False
-
-        # Require real two-sided depth
-        if book.total_bid_depth_usdc < 250.0 or book.best_bid_size < 20.0 or book.best_ask_size < 20.0:
+        if book.total_bid_depth_usdc < 100.0 or book.best_bid_size < 15.0 or book.best_ask_size < 15.0:
             return False
-
         return True
 
     def _post_counter_sell(
@@ -257,18 +259,20 @@ class ActiveMarketMaker:
         shares: float,
         avg_entry_price: float,
         book: OrderBook,
+        fair_prob: Optional[float] = None,
         force_aggressive: bool = False,
     ) -> MMQuote:
-        """Create a counter-SELL quote using inventory skew, or step down if held too long."""
+        """Create a counter-SELL quote anchored to Fair Value + Inventory Skew."""
         now = time.time()
-        inv_skew = min(shares / 150.0, 1.0) * 0.015
+        inv_skew = min(shares / 150.0, 1.0) * 0.012
+        anchor_px = fair_prob if fair_prob is not None else avg_entry_price
 
         if force_aggressive and book.best_bid:
-            # Step down toward best_bid to free capital instead of bagholding
-            sell_price = round(max(book.best_bid, (book.best_ask or book.best_bid) - 0.02), 3)
+            sell_price = round(max(book.best_bid, (book.best_ask or book.best_bid) - 0.015), 3)
         else:
-            target_ask = (book.best_ask or avg_entry_price + 0.02) - 0.01 - inv_skew
-            sell_price = round(min(0.99, max(target_ask, avg_entry_price + 0.01)), 3)
+            fair_target = anchor_px + 0.01 - inv_skew
+            ask_target = (book.best_ask or avg_entry_price + 0.02) - 0.01 - inv_skew
+            sell_price = round(min(0.99, max(fair_target, ask_target, avg_entry_price + 0.01)), 3)
 
         sell_qid = f"Q-SELL-{int(now*1000)}-{uuid.uuid4().hex[:4]}"
         quote = MMQuote(
@@ -284,24 +288,33 @@ class ActiveMarketMaker:
             market_ask_at_quote=book.best_ask or 0.0,
             spread_at_quote=round(book.spread or 0.0, 3),
             created_at=now,
+            fair_value=round(fair_prob, 3) if fair_prob is not None else 0.0,
         )
         self.active_quotes[sell_qid] = quote
         return quote
 
-    def _trigger_stop_loss(self, q: MMQuote, pos_shares: float, book: OrderBook) -> bool:
-        """Exit held position at market bid when loss exceeds stop_loss_pct."""
+    def _should_stop_loss(self, pos: Any, book: OrderBook, fair_prob: Optional[float]) -> bool:
+        """Exit when live Fair Value deteriorates >3c below entry OR catastrophe -22% bid drop."""
+        if fair_prob is not None and fair_prob <= (pos.avg_entry_price - 0.03):
+            return True
+        if book.best_bid and book.best_bid <= pos.avg_entry_price * (1.0 - self.stop_loss_pct):
+            return True
+        return False
+
+    def _trigger_stop_loss(self, q: MMQuote, pos_shares: float, book: OrderBook, reason: str = "") -> bool:
+        """Exit held position at market bid."""
         trade = self.trader.execute_sell(q.token_id, pos_shares, book)
         if trade:
             q.status = "STOPPED_OUT"
             q.fill_time = time.time()
             q.realized_profit = trade.realized_pnl
             self.history.append(q)
-            logger.warning(f"🛑 [STOP-LOSS EXIT] {q.question[:35]}... PnL: ${trade.realized_pnl:+.2f}")
+            logger.warning(f"🛑 [STOP-LOSS EXIT] {q.question[:35]}... ({reason}) PnL: ${trade.realized_pnl:+.2f}")
             return True
         return False
 
     def update(self, markets: List[MarketSummary], fetcher: OrderBookFetcher) -> Dict[str, Any]:
-        """Runs on each tick: enforces kill-switch, checks fills, manages risk/repricings, reconciles inventory, and places new quotes."""
+        """Runs on each tick: enforces kill-switch, checks fills, manages risk/repricings, reconciles inventory, and quotes crypto edge."""
         self._check_kill_switch()
         fills = self._check_fills(fetcher)
         self._manage_open_quotes_and_risk(fetcher)
@@ -329,11 +342,12 @@ class ActiveMarketMaker:
             if not book or not book.best_bid or not book.best_ask:
                 continue
 
+            fair_prob = self._get_live_fair_prob(q.token_id, book)
+
             if q.side == "BUY":
                 if self.trader.balance < (q.quote_price * q.shares):
                     q.status = "CANCELLED"
                     continue
-                # Passive BUY fills only when sellers push best_ask down to or below our bid
                 if book.best_ask <= q.quote_price:
                     q.status = "FILLED"
                     q.fill_time = now
@@ -348,7 +362,7 @@ class ActiveMarketMaker:
                     )
                     if trade:
                         fills_count += 1
-                        logger.info(f"🎯 [MM FILL - BUY] {q.question[:35]}... {q.shares} shares @ ${q.quote_price:.3f}")
+                        logger.info(f"🎯 [MM FILL - BUY] {q.question[:35]}... {q.shares}sh @ ${q.quote_price:.3f} (Fair: ${fair_prob or 0:.3f})")
                         pos = self.trader.positions.get(q.token_id)
                         held_shares = pos.shares if pos else q.shares
                         entry_px = pos.avg_entry_price if pos else q.quote_price
@@ -360,13 +374,13 @@ class ActiveMarketMaker:
                             shares=held_shares,
                             avg_entry_price=entry_px,
                             book=book,
+                            fair_prob=fair_prob,
                         )
 
             elif q.side == "SELL":
                 if q.token_id not in self.trader.positions:
                     q.status = "CANCELLED"
                     continue
-                # Passive SELL fills only when buyers push best_bid up to or above our ask
                 if book.best_bid >= q.quote_price:
                     q.status = "FILLED"
                     q.fill_time = now
@@ -388,7 +402,7 @@ class ActiveMarketMaker:
         return fills_count
 
     def _manage_open_quotes_and_risk(self, fetcher: OrderBookFetcher, max_buy_age: float = 300.0):
-        """Cancel stale BUY quotes; stop-loss or reprice SELL quotes so inventory is never abandoned."""
+        """Cancel BUY quotes if fair-value edge disappears; manage SELL exits using Fair Value."""
         now = time.time()
         for qid, q in list(self.active_quotes.items()):
             if q.status != "OPEN":
@@ -402,13 +416,20 @@ class ActiveMarketMaker:
                     risk = self.spot_anchor.get_market_risk_signal(q.question, q.side)
                     if risk.get("action") == "CANCEL_AND_WAIT":
                         q.status = "CANCELLED"
-                        logger.info(f"🛡️ [TOXICITY SHIELD] Cancelled BUY quote on '{q.question[:30]}...' | {risk.get('reason')}")
+                        logger.info(f"🛡️ [TOXICITY SHIELD] Cancelled BUY on '{q.question[:30]}...' | {risk.get('reason')}")
                         continue
                 if now - q.created_at > max_buy_age:
                     q.status = "CANCELLED"
                     continue
                 book = fetcher.fetch_order_book(q.token_id)
                 if book and book.midpoint:
+                    fair_prob = self._get_live_fair_prob(q.token_id, book)
+                    if fair_prob is not None:
+                        q.fair_value = round(fair_prob, 3)
+                        if q.quote_price > (fair_prob - 0.015):
+                            q.status = "CANCELLED"
+                            logger.info(f"📉 [EDGE GONE] Cancelled BUY ${q.quote_price:.3f} > Fair ${fair_prob:.3f}")
+                            continue
                     drift = abs(book.midpoint - q.quote_price) / q.quote_price
                     if drift > 0.05:
                         q.status = "CANCELLED"
@@ -423,16 +444,19 @@ class ActiveMarketMaker:
                 if not book or not book.best_bid or not book.best_ask:
                     continue
 
-                # 1. Hard Stop-Loss check
-                if book.best_bid <= pos.avg_entry_price * (1.0 - self.stop_loss_pct):
-                    self._trigger_stop_loss(q, pos.shares, book)
+                fair_prob = self._get_live_fair_prob(q.token_id, book)
+                if fair_prob is not None:
+                    q.fair_value = round(fair_prob, 3)
+
+                if self._should_stop_loss(pos, book, fair_prob):
+                    reason = f"Fair ${fair_prob or 0:.3f} vs Entry ${pos.avg_entry_price:.3f}"
+                    self._trigger_stop_loss(q, pos.shares, book, reason=reason)
                     continue
 
-                # 2. Reprice stale or drifted SELL quote (never orphan inventory!)
                 drift = abs(book.midpoint - q.quote_price) / q.quote_price if book.midpoint else 0.0
-                if (now - q.created_at > 180.0) or (drift > 0.04):
+                if (now - q.created_at > 180.0) or ((now - q.created_at > 20.0) and drift > 0.04):
                     q.status = "REPRICED"
-                    force_agg = (now - pos.created_at) > 360.0
+                    force_agg = (now - pos.created_at) > 900.0
                     self._post_counter_sell(
                         token_id=q.token_id,
                         condition_id=q.condition_id,
@@ -441,6 +465,7 @@ class ActiveMarketMaker:
                         shares=pos.shares,
                         avg_entry_price=pos.avg_entry_price,
                         book=book,
+                        fair_prob=fair_prob,
                         force_aggressive=force_agg,
                     )
 
@@ -458,13 +483,14 @@ class ActiveMarketMaker:
             if not book or not book.best_bid or not book.best_ask:
                 continue
 
-            if book.best_bid <= pos.avg_entry_price * (1.0 - self.stop_loss_pct):
+            fair_prob = self._get_live_fair_prob(token_id, book)
+            if self._should_stop_loss(pos, book, fair_prob):
                 trade = self.trader.execute_sell(token_id, pos.shares, book)
                 if trade:
                     logger.warning(f"🛑 [STOP-LOSS SWEEP] {pos.question[:35]}... PnL: ${trade.realized_pnl:+.2f}")
                 continue
 
-            force_agg = (now - pos.created_at) > 360.0
+            force_agg = (now - pos.created_at) > 900.0
             self._post_counter_sell(
                 token_id=token_id,
                 condition_id=pos.condition_id,
@@ -473,6 +499,7 @@ class ActiveMarketMaker:
                 shares=pos.shares,
                 avg_entry_price=pos.avg_entry_price,
                 book=book,
+                fair_prob=fair_prob,
                 force_aggressive=force_agg,
             )
 
@@ -496,22 +523,81 @@ class ActiveMarketMaker:
             if not m.clob_token_ids or m.liquidity < 3000.0 or m.total_volume < 1000.0:
                 continue
 
+            contract = parse_crypto_contract(m.id, m.question, m.end_date)
+            if not contract:
+                continue
+
             token_id = m.clob_token_ids[0]
             if token_id in active_exposure:
                 continue
 
-            # Spot Anchor Volatility Shield: Skip crypto contracts during BTC momentum spikes
-            if self.spot_anchor and self.spot_anchor.is_volatile:
-                q_low = m.question.lower()
-                if "bitcoin" in q_low or "btc" in q_low:
-                    continue
-
-            book = fetcher.fetch_order_book(token_id)
-            if not book or not self._is_safe_market(m, book):
+            spot = self.spot_anchor.get_spot(contract.asset) if self.spot_anchor else 0.0
+            if spot <= 0:
                 continue
 
-            my_bid = round(book.best_bid + 0.01, 3)
-            if my_bid < book.best_ask:
+            is_vol = self.spot_anchor.is_asset_volatile(contract.asset)
+            if is_vol:
+                continue
+
+            book = fetcher.fetch_order_book(token_id)
+            if not book or not self._is_safe_book(book):
+                continue
+
+            self.contract_by_token[token_id] = contract
+            fv = self.fair_engine.evaluate_fair_value(contract, spot, book.midpoint, is_vol)
+            if not fv:
+                continue
+            fair_prob = fv["fair_prob"]
+            self.fair_prob_cache[token_id] = fair_prob
+
+            # Mode 1: Lead-Lag Snipe if Polymarket best_ask lags spot by >= 4.5 cents
+            if book.best_ask <= (fair_prob - self.min_edge_snipe):
+                trade = self.trader.execute_buy(
+                    token_id=token_id,
+                    condition_id=m.condition_id,
+                    question=m.question,
+                    outcome=m.outcomes[0] if m.outcomes else "Yes",
+                    target_amount_usdc=self.quote_size_usdc,
+                    book=book,
+                )
+                if trade and trade.shares >= MIN_SHARE_ORDER:
+                    snipe_qid = f"Q-SNIPE-{int(now*1000)}-{uuid.uuid4().hex[:4]}"
+                    self.active_quotes[snipe_qid] = MMQuote(
+                        quote_id=snipe_qid,
+                        token_id=token_id,
+                        condition_id=m.condition_id,
+                        question=m.question,
+                        outcome=m.outcomes[0] if m.outcomes else "Yes",
+                        side="BUY",
+                        quote_price=round(trade.avg_price, 3),
+                        shares=round(trade.shares, 1),
+                        market_bid_at_quote=book.best_bid,
+                        market_ask_at_quote=book.best_ask,
+                        spread_at_quote=book.spread or 0.0,
+                        created_at=now,
+                        fair_value=round(fair_prob, 3),
+                        status="FILLED",
+                        fill_time=now,
+                    )
+                    self._post_counter_sell(
+                        token_id=token_id,
+                        condition_id=m.condition_id,
+                        question=m.question,
+                        outcome=m.outcomes[0] if m.outcomes else "Yes",
+                        shares=trade.shares,
+                        avg_entry_price=trade.avg_price,
+                        book=book,
+                        fair_prob=fair_prob,
+                    )
+                    active_exposure.add(token_id)
+                    quotes_created += 1
+                    logger.info(f"⚡ [SPOT SNIPE] Bought {trade.shares:.1f}sh @ ${trade.avg_price:.3f} vs Fair ${fair_prob:.3f} on '{m.question[:35]}...'")
+                    continue
+
+            # Mode 2: Fair-Value Maker Bid (only bid at least 2.5 cents below Fair Value)
+            fair_bid_cap = round(fair_prob - self.min_edge_maker, 3)
+            my_bid = round(min(book.best_bid + 0.01, fair_bid_cap), 3)
+            if my_bid >= book.best_bid and my_bid < book.best_ask and my_bid >= 0.10:
                 shares = round(self.quote_size_usdc / my_bid, 1)
                 if shares < MIN_SHARE_ORDER:
                     continue
@@ -529,10 +615,13 @@ class ActiveMarketMaker:
                     market_ask_at_quote=book.best_ask,
                     spread_at_quote=book.spread or 0.0,
                     created_at=now,
+                    fair_value=round(fair_prob, 3),
                 )
                 active_exposure.add(token_id)
                 quotes_created += 1
-                logger.info(f"✨ [MM QUOTE] Bidding ${my_bid:.3f} ({shares}sh) on '{m.question[:35]}...' (Spread: {book.spread_pct:.1f}%)")
+                logger.info(
+                    f"✨ [FV QUOTE] Bid ${my_bid:.3f} (Fair: ${fair_prob:.3f}, IV: {fv['implied_vol']:.2f}) on '{m.question[:35]}...'"
+                )
 
         return quotes_created
 
@@ -548,6 +637,7 @@ class ActiveMarketMaker:
                 "outcome": q.outcome,
                 "side": q.side,
                 "price": q.quote_price,
+                "fair_value": q.fair_value,
                 "shares": q.shares,
                 "market_bid": q.market_bid_at_quote,
                 "market_ask": q.market_ask_at_quote,

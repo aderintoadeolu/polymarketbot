@@ -13,8 +13,11 @@ from config import (
     PAPER_STARTING_BALANCE,
     QUOTE_SIZE_USDC,
     MAX_ACTIVE_MARKETS,
+    MIN_EQUITY_FLOOR_USDC,
     MAX_DAILY_LOSS_USDC,
     STOP_LOSS_PCT,
+    MIN_EDGE_MAKER,
+    MIN_EDGE_SNIPE,
 )
 from market_scanner import MarketScanner
 from orderbook import OrderBookFetcher
@@ -40,11 +43,14 @@ spot_anchor = SpotAnchor()
 mm = ActiveMarketMaker(
     paper_trader=trader,
     spot_anchor=spot_anchor,
-    min_spread_pct=4.0,
+    min_spread_pct=2.5,
     quote_size_usdc=QUOTE_SIZE_USDC,
     max_active_markets=MAX_ACTIVE_MARKETS,
+    min_equity_floor_usdc=MIN_EQUITY_FLOOR_USDC,
     max_daily_loss_usdc=MAX_DAILY_LOSS_USDC,
     stop_loss_pct=STOP_LOSS_PCT,
+    min_edge_maker=MIN_EDGE_MAKER,
+    min_edge_snipe=MIN_EDGE_SNIPE,
 )
 
 loop_state = {
@@ -78,8 +84,12 @@ async def background_scanner_loop():
                         price_map[tid] = b.midpoint
                 trader.update_market_prices(price_map)
 
-            # 2. Fetch active markets (scan top 80 so non-sports filters still leave strong targets)
-            markets = await asyncio.to_thread(scanner.fetch_markets, limit=80, order="volume24hr")
+            # 2. Fetch top 200 active markets (2 pages in parallel) to capture all crypto strike contracts
+            page1, page2 = await asyncio.gather(
+                asyncio.to_thread(scanner.fetch_markets, limit=100, offset=0, order="volume24hr"),
+                asyncio.to_thread(scanner.fetch_markets, limit=100, offset=100, order="volume24hr"),
+            )
+            markets = page1 + page2
 
             # 3. Update Precision Market Maker (Kill-switch, fills, repricing/stop-loss, inventory reconciliation, quotes)
             mm_res = await asyncio.to_thread(mm.update, markets, fetcher)
@@ -164,9 +174,13 @@ async def handle_status_api(request):
             "starting_capital": PAPER_STARTING_BALANCE,
             "quote_size_usdc": QUOTE_SIZE_USDC,
             "max_active_markets": MAX_ACTIVE_MARKETS,
+            "min_equity_floor_usdc": MIN_EQUITY_FLOOR_USDC,
             "max_daily_loss_usdc": MAX_DAILY_LOSS_USDC,
             "stop_loss_pct": STOP_LOSS_PCT,
+            "min_edge_maker": MIN_EDGE_MAKER,
+            "min_edge_snipe": MIN_EDGE_SNIPE,
             "kill_switch_triggered": mm.kill_switch_triggered,
+            "permanent_halt": mm.permanent_halt,
             "kill_switch_reason": mm.kill_switch_reason,
         },
         "portfolio": {
@@ -275,9 +289,9 @@ async def handle_dashboard(request):
   <div class="container">
     <header>
       <div>
-        <h1>⚡ Polymarket Precision Market Maker (${PAPER_STARTING_BALANCE:.0f} Pilot)</h1>
+        <h1>⚡ Polymarket Crypto Fair-Value Bot (${PAPER_STARTING_BALANCE:.0f} Pilot)</h1>
         <p style="color: #64748b; font-size: 0.85rem; margin-top: 4px;">
-          ${QUOTE_SIZE_USDC:.0f}/Quote &bull; Max {MAX_ACTIVE_MARKETS} Markets &bull; -{STOP_LOSS_PCT*100:.0f}% Stop-Loss &bull; -${MAX_DAILY_LOSS_USDC:.2f} Daily Kill-Switch
+          Spot-Anchored BTC/ETH &bull; ${QUOTE_SIZE_USDC:.0f}/Quote &bull; Min Edge {MIN_EDGE_MAKER*100:.1f}¢ &bull; Equity Floor ${MIN_EQUITY_FLOOR_USDC:.2f}
         </p>
       </div>
       <div>
@@ -306,10 +320,10 @@ async def handle_dashboard(request):
         <div class="card-val">{trader.wins}W / {trader.losses}L</div>
       </div>
       <div class="card">
-        <div class="card-title">Spot BTC Anchor</div>
-        <div class="card-val" style="color: #f59e0b;">${spot_info['btc_price']:,.2f}</div>
+        <div class="card-title">Spot BTC / ETH Anchor</div>
+        <div class="card-val" style="color: #f59e0b; font-size: 1.2rem;">BTC ${spot_info['btc_price']:,.0f} | ETH ${spot_info.get('eth_price', 0):,.0f}</div>
         <div style="font-size: 0.75rem; color: {'#ef4444' if spot_info['is_volatile'] else '#10b981'}; margin-top: 4px;">
-          1m Vel: {spot_info['velocity_1m_pct']:+.2f}% &bull; {'🛡️ SHIELD' if spot_info['is_volatile'] else '🟢 NORMAL'}
+          BTC 1m: {spot_info['velocity_1m_pct']:+.2f}% &bull; {'🛡️ SHIELD' if spot_info['is_volatile'] else '🟢 NORMAL'}
         </div>
       </div>
       <div class="card">
@@ -369,6 +383,7 @@ async def handle_dashboard(request):
               <th>Side</th>
               <th>Market Question</th>
               <th style="text-align: right;">Our Quote</th>
+              <th style="text-align: right;">Fair Value</th>
               <th style="text-align: right;">Market Spread</th>
               <th style="text-align: right;">Shares</th>
               <th style="text-align: center;">Status</th>
@@ -381,6 +396,7 @@ async def handle_dashboard(request):
               <td><span style="color: {'#10b981' if q['side']=='BUY' else '#f43f5e'}; font-weight: 700;">{q['side']}</span></td>
               <td style="max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{q['question']}</td>
               <td style="text-align: right; font-weight: 600;">${q['price']:.3f}</td>
+              <td style="text-align: right; color: #f59e0b; font-weight: 600;">{f"${q.get('fair_value', 0):.3f}" if q.get('fair_value', 0) > 0 else "-"}</td>
               <td style="text-align: right; color: #10b981;">{q['spread_pct']:.1f}%</td>
               <td style="text-align: right;">{q['shares']:.1f}</td>
               <td style="text-align: center;">
@@ -390,7 +406,7 @@ async def handle_dashboard(request):
                 {f"${q['profit']:+.2f}" if q['profit'] != 0 else "-"}
               </td>
             </tr>
-            ''' for q in quotes) or '<tr><td colspan="7" style="text-align:center; padding: 20px; color: #64748b;">Evaluating markets... quotes will be posted shortly.</td></tr>'}
+            ''' for q in quotes) or '<tr><td colspan="8" style="text-align:center; padding: 20px; color: #64748b;">Evaluating crypto strike contracts... quotes will appear when Fair Value edge >= 2.5c.</td></tr>'}
           </tbody>
         </table>
       </div>

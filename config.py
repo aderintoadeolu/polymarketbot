@@ -34,15 +34,18 @@ POLYMARKET_PASSPHRASE = os.getenv("POLYMARKET_PASSPHRASE", "")
 PAPER_STARTING_BALANCE = float(os.getenv("PAPER_STARTING_BALANCE", "30.0"))  # in USDC
 PORTFOLIO_FILE = BASE_DIR / "paper_portfolio.json"
 
-# Risk & Strategy Defaults (Calibrated for $30 Micro-Pilot)
-MIN_LIQUIDITY_USDC = float(os.getenv("MIN_LIQUIDITY_USDC", "5000.0"))
+# Risk & Strategy Defaults (Calibrated for $30 Crypto Fair-Value Pilot)
+MIN_LIQUIDITY_USDC = float(os.getenv("MIN_LIQUIDITY_USDC", "3000.0"))
 QUOTE_SIZE_USDC = float(os.getenv("QUOTE_SIZE_USDC", "5.0"))  # $5 per quote (~16.7% of $30)
 MAX_ACTIVE_MARKETS = int(os.getenv("MAX_ACTIVE_MARKETS", "3"))  # Max $15 deployed at once
 MAX_POSITION_SIZE_USDC = float(os.getenv("MAX_POSITION_SIZE_USDC", "6.0"))
 MAX_PORTFOLIO_ALLOCATION_PCT = float(os.getenv("MAX_PORTFOLIO_ALLOCATION_PCT", "0.25"))  # Max 25% in one market
+MIN_EQUITY_FLOOR_USDC = float(os.getenv("MIN_EQUITY_FLOOR_USDC", "24.0"))  # Permanent equity floor (-20% max total loss)
 MAX_DAILY_LOSS_USDC = float(os.getenv("MAX_DAILY_LOSS_USDC", "4.50"))  # Daily circuit breaker (-15% of $30)
-STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "0.12"))  # 12% per-position hard stop-loss
+STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "0.22"))  # 22% catastrophe stop (primary stop uses live fair value)
 MIN_SHARE_ORDER = float(os.getenv("MIN_SHARE_ORDER", "5.0"))  # Polymarket CLOB min share size
-MIN_SPREAD_THRESHOLD_PCT = float(os.getenv("MIN_SPREAD_THRESHOLD_PCT", "0.04"))  # 4% spread minimum for market making
+MIN_EDGE_MAKER = float(os.getenv("MIN_EDGE_MAKER", "0.025"))  # Require 2.5 cents edge below fair value to bid
+MIN_EDGE_SNIPE = float(os.getenv("MIN_EDGE_SNIPE", "0.045"))  # Require 4.5 cents edge to snipe best_ask
+MIN_SPREAD_THRESHOLD_PCT = float(os.getenv("MIN_SPREAD_THRESHOLD_PCT", "0.025"))  # 2.5% spread minimum
 ARBITRAGE_MIN_PROFIT_PCT = float(os.getenv("ARBITRAGE_MIN_PROFIT_PCT", "0.01"))  # 1% minimum profit margin
 SIMULATED_LATENCY_MS = int(os.getenv("SIMULATED_LATENCY_MS", "150"))  # 150ms roundtrip delay
